@@ -640,7 +640,7 @@ export default {
     },
     confirmDeleteRecord(record) {
       if (confirm(`Удалить запись по автомобилю "${record.CarNumber || 'Без номера'}"?`)) {
-        this.store.dispatchSync("delRow", record.ID, "Records");
+        this.store.dispatchSync("deleteRow", record.ID, "Records");
         const idx = this.store.db.records.findIndex((x) => x.ID === record.ID);
         if (idx > -1) {
           this.store.db.records.splice(idx, 1);
