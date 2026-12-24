@@ -19,7 +19,7 @@ export const supabase = createClient(SUPABASE_URL || "", SUPABASE_ANON_KEY || ""
 
 const FIELD_MAPS = {
   users: {
-    id: "ID", username: "Username", password: "Password",
+    id: "ID", username: "Username",
     name: "Name", phone: "Phone", role: "Role", status: "Status",
     organization_id: "OrganizationID", created_at: "CreatedAt",
     last_login_at: "LastLoginAt",
@@ -148,7 +148,8 @@ export function toDb(table, appObj) {
     if (key.startsWith("_")) continue; // skip internal fields
     const dbKey = revMap[key] || key;
     if (FIELD_MAPS[table][dbKey] !== undefined || Object.values(FIELD_MAPS[table]).includes(key)) {
-      result[dbKey] = value;
+      // Cleared form fields come as "", which uuid/timestamp columns reject
+      result[dbKey] = value === "" && /_(id|time|at|date)$/.test(dbKey) ? null : value;
     }
   }
   return result;
@@ -158,11 +159,47 @@ function resolveTable(sheetName) {
   return TABLE_MAP[sheetName] || STORE_KEY_MAP[sheetName] || sheetName;
 }
 
+/**
+ * Network, gateway, connection and expired-token errors may pass on retry.
+ * Anything else with a database code (RLS, constraints, bad data) will fail every time.
+ */
+function isRetryableError(error) {
+  const code = String(error.code || "");
+  if (!code) return true;
+  return /^(08|53|57)/.test(code) || /^(40001|40P01|PGRST00[0-3]|PGRST30[0-3])$/.test(code);
+}
+
 function handleError(error) {
   if (error) {
     console.error("Supabase Error:", error);
-    throw new Error(error.message || "Ошибка базы данных");
+    const err = new Error(error.message || "Ошибка базы данных");
+    err.code = error.code;
+    err.retryable = isRetryableError(error);
+    throw err;
   }
+}
+
+const UNIQUE_VIOLATION = "23505";
+
+/**
+ * A retried insert may hit rows saved by the previous attempt whose response was lost.
+ * Returns those rows if all of them are already stored, otherwise null.
+ */
+async function findAlreadySaved(table, error, dbObjects) {
+  if (error?.code !== UNIQUE_VIOLATION) return null;
+  const ids = dbObjects.map((o) => o.id).filter(Boolean);
+  if (ids.length !== dbObjects.length) return null;
+  const { data, error: readError } = await supabase.from(table).select("*").in("id", ids);
+  handleError(readError);
+  return data.length === ids.length ? data : null;
+}
+
+function requireUpdatedRow(data) {
+  // RLS hides forbidden rows, so a rejected update returns an empty list without an error
+  if (!data || data.length === 0) {
+    throw new Error("Запись не найдена или недостаточно прав для изменения");
+  }
+  return data[0];
 }
 
 function isValidUUID(str) {
@@ -278,30 +315,20 @@ export async function registerUserWithOrg(username, password, orgMode, orgValue)
     .maybeSingle();
   if (existing) throw new Error("Пользователь с таким логином уже существует");
 
-  let orgId = null;
-
   if (orgMode === "create") {
-    // Check if organization name is already taken
+    // Friendly check; the unique constraint is enforced by the database
     const { data: existingOrg } = await supabase
       .from("organizations")
       .select("id")
       .eq("name", orgValue.trim())
       .maybeSingle();
     if (existingOrg) throw new Error("Организация с таким названием уже существует");
-
-    // Create new organization
-    const { data: newOrg, error: orgErr } = await supabase
-      .from("organizations")
-      .insert({ name: orgValue.trim() })
-      .select()
-      .single();
-    handleError(orgErr);
-    orgId = newOrg.id;
-  } else {
-    orgId = orgValue;
   }
 
-  const role = orgMode === "create" ? "SenMaster" : "Master";
+  // The signup trigger assigns role and status itself and creates the new organization
+  const orgData = orgMode === "create"
+    ? { organization_name: orgValue.trim() }
+    : { organization_id: orgValue };
   const email = `${cleanUsername}@asm.kg`;
 
   const { error: signUpErr } = await supabase.auth.signUp({
@@ -309,8 +336,7 @@ export async function registerUserWithOrg(username, password, orgMode, orgValue)
     password,
     options: {
       data: {
-        role,
-        organization_id: orgId,
+        ...orgData,
         username: cleanUsername,
         name: "",
         phone: "",
@@ -331,12 +357,13 @@ export async function approveUser(userId, data) {
   if (!data) return getTable("Users");
   
   // Fetch current user details to have full context for updating claims
-  const { data: profile } = await supabase
+  const { data: profile, error: profileErr } = await supabase
     .from("users")
     .select("*")
     .eq("id", userId)
-    .single();
-    
+    .maybeSingle();
+  handleError(profileErr);
+
   if (!profile) throw new Error("Пользователь не найден");
   
   const appProfile = toApp("users", profile);
@@ -410,7 +437,7 @@ export async function getInitData(role, userId, orgId) {
 
   const recordsQuery = supabase.from("records").select("*").order("start_time", { ascending: false });
   const servicesQuery = supabase.from("services").select("*").order("name", { ascending: true });
-  const usersQuery = supabase.from("users").select("id, username, password, role, status, name, phone, organization_id, created_at, last_login_at");
+  const usersQuery = supabase.from("users").select("id, username, role, status, name, phone, organization_id, created_at, last_login_at");
   const brandsQuery = supabase.from("brands").select("*").order("name", { ascending: true });
   const modelsQuery = supabase.from("models").select("*").order("name", { ascending: true });
   const welcomescreensQuery = supabase.from("welcome_screens").select("*");
@@ -551,6 +578,8 @@ export async function addRow(sheetName, obj) {
   }
 
   const { data, error } = await supabase.from(table).insert(dbObj).select();
+  const saved = await findAlreadySaved(table, error, [dbObj]);
+  if (saved) return toApp(table, saved[0]);
   handleError(error);
 
   return toApp(table, data[0]);
@@ -578,7 +607,16 @@ export async function addRows(sheetName, objects) {
     return dbObj;
   });
 
+  if (table === "organization_brands" || table === "organization_models") {
+    // The pair itself is the key: an existing one is already what the user asked for
+    const { error } = await supabase.from(table).upsert(dbObjects, { ignoreDuplicates: true });
+    handleError(error);
+    return dbObjects.map((row) => toApp(table, row));
+  }
+
   const { data, error } = await supabase.from(table).insert(dbObjects).select();
+  const saved = await findAlreadySaved(table, error, dbObjects);
+  if (saved) return saved.map((row) => toApp(table, row));
   handleError(error);
 
   return (data || []).map((row) => toApp(table, row));
@@ -601,7 +639,7 @@ export async function updateRecord(obj) {
 
   const { data, error } = await supabase.from("records").update(dbObj).eq("id", id).select();
   handleError(error);
-  return toApp("records", data[0]);
+  return toApp("records", requireUpdatedRow(data));
 }
 
 export async function updateRow(sheetName, obj) {
@@ -612,7 +650,7 @@ export async function updateRow(sheetName, obj) {
 
   const { data, error } = await supabase.from(table).update(dbObj).eq("id", id).select();
   handleError(error);
-  return toApp(table, data[0]);
+  return toApp(table, requireUpdatedRow(data));
 }
 
 export async function deleteRow(sheetName, id) {
@@ -635,6 +673,13 @@ export async function deleteRow(sheetName, id) {
   }
   const { error } = await query;
   handleError(error);
+
+  if (typeof id !== "object") {
+    // A delete forbidden by RLS reports success, so make sure the row is gone
+    const { data: left, error: checkError } = await supabase.from(table).select("id").eq("id", id);
+    handleError(checkError);
+    if (left.length > 0) throw new Error("Недостаточно прав для удаления");
+  }
   return { id };
 }
 

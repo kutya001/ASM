@@ -51,7 +51,11 @@
    VITE_SUPABASE_ANON_KEY="your-anon-key"
    ```
 
-4. **Запустите dev-сервер**:
+4. **Подготовьте базу Supabase** (SQL Editor):
+   - новая база — выполните `schema.sql`;
+   - существующая база — выполните новые файлы из `supabase/migrations/` по порядку, до публикации новой версии сайта.
+
+5. **Запустите dev-сервер**:
    ```bash
    npm run dev
    ```

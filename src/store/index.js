@@ -19,6 +19,29 @@ import {
 import { generateUUID } from "../utils/helpers";
 
 
+// Unsaved changes survive a page reload: they are kept per user until the server accepts or rejects them
+const RETRY_BASE_MS = 4000;
+const RETRY_MAX_MS = 60000;
+const queueStorageKey = (userId) => `asm_sync_queue_${userId}`;
+
+function readStoredQueue(userId) {
+  try {
+    const tasks = JSON.parse(localStorage.getItem(queueStorageKey(userId)) || "[]");
+    return Array.isArray(tasks) ? tasks : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function writeStoredQueue(userId, tasks) {
+  try {
+    if (tasks.length > 0) localStorage.setItem(queueStorageKey(userId), JSON.stringify(tasks));
+    else localStorage.removeItem(queueStorageKey(userId));
+  } catch (e) {
+    console.warn("Не удалось сохранить очередь изменений:", e);
+  }
+}
+
 export const useMainStore = defineStore("main", {
   state: () => {
     let savedUser = null;
@@ -64,6 +87,7 @@ export const useMainStore = defineStore("main", {
       activeGameScore: 0,
       gameTimerInterval: null,
       _realtimeChannel: null,
+      _runningQueue: null,
     };
   },
   getters: {
@@ -128,6 +152,12 @@ export const useMainStore = defineStore("main", {
         const appUser = toApp("users", profile);
         this.user = appUser;
         localStorage.setItem("currentUser", JSON.stringify(appUser));
+
+        // Access rules compare JWT claims with the profile: get a fresh token if rights have changed
+        const claims = session.user.app_metadata || {};
+        if (claims.role !== profile.role || (claims.organization_id || null) !== (profile.organization_id || null)) {
+          await supabase.auth.refreshSession();
+        }
         return appUser;
       } catch (err) {
         console.warn("Session check failed:", err);
@@ -312,6 +342,7 @@ export const useMainStore = defineStore("main", {
 
         // Start Realtime subscription instead of polling
         this.startRealtimeSync();
+        this.resumeSyncQueue();
       } catch (e) {
         this.initError = e.message;
       } finally {
@@ -364,6 +395,9 @@ export const useMainStore = defineStore("main", {
         console.warn("Auth signout failed silently:", e);
       }
       this.user = null;
+      // Unsaved changes stay in localStorage under this user's key and continue after the next login
+      this.syncQueue = [];
+      this.isSyncing = false;
       this.db = {
         records: [],
         services: [],
@@ -418,7 +452,15 @@ export const useMainStore = defineStore("main", {
         }
       }
 
-      this.syncQueue.push({ taskName, payload, sheet });
+      if (Array.isArray(payload) && !isJunction) {
+        payload.forEach((item) => { if (!item.ID) item.ID = generateUUID(); });
+      }
+
+      const task = { key: generateUUID(), taskName, payload, sheet };
+      this.syncQueue.push(task);
+      if (this.user) {
+        writeStoredQueue(this.user.ID, [...readStoredQueue(this.user.ID), task]);
+      }
 
       // --- Optimistic UI Updates ---
       try {
@@ -494,11 +536,31 @@ export const useMainStore = defineStore("main", {
       }
       // --- End of Optimistic UI Updates ---
 
-      if (this.syncQueue.length === 1) {
-        this.processSyncQueue();
+      this.processSyncQueue();
+    },
+    resumeSyncQueue() {
+      if (!this.user) return;
+      if (this.syncQueue.length === 0) {
+        this.syncQueue = readStoredQueue(this.user.ID);
       }
+      this.processSyncQueue();
     },
     async processSyncQueue() {
+      const queue = this.syncQueue;
+      if (!this.user || queue.length === 0 || this._runningQueue === queue) return;
+      this._runningQueue = queue;
+      this.isSyncing = true;
+
+      const ownerId = this.user.ID;
+      // Logout replaces the queue, so results of the old one must not touch the new session
+      const isCurrent = () => this.syncQueue === queue;
+      const finishTask = (task) => {
+        queue.shift();
+        writeStoredQueue(ownerId, readStoredQueue(ownerId).filter((t) => t.key !== task.key));
+      };
+      let attempts = 0;
+      let hasRejected = false;
+
       const parseRecordServices = (r) => {
         if (r && r.ServicesJSON) {
           try {
@@ -511,13 +573,18 @@ export const useMainStore = defineStore("main", {
         }
       };
 
-      while (this.syncQueue.length > 0) {
-        let task = this.syncQueue[0];
+      while (isCurrent() && queue.length > 0) {
+        let task = queue[0];
         try {
           this.syncStatus = "updating";
+          // Without a session the request would go out as anonymous and be rejected for good
+          const { data: { session } } = await supabase.auth.getSession();
+          if (!isCurrent()) break;
+          if (!session) throw Object.assign(new Error("Сессия недоступна"), { retryable: true });
           let newData;
           if (task.taskName === "updateRecord") {
             newData = await updateRecord(task.payload);
+            if (!isCurrent()) { finishTask(task); break; }
             if (newData) {
               parseRecordServices(newData);
               const idx = this.db.records.findIndex(r => r.ID === newData.ID);
@@ -532,6 +599,7 @@ export const useMainStore = defineStore("main", {
               task.payload.id,
               task.payload.data,
             );
+            if (!isCurrent()) { finishTask(task); break; }
             if (newData) {
               const idx = this.db.users.findIndex(u => u.ID === newData.ID);
               if (idx !== -1) {
@@ -540,6 +608,7 @@ export const useMainStore = defineStore("main", {
             }
           } else if (task.taskName === "addRow") {
             newData = await addRow(task.sheet, task.payload);
+            if (!isCurrent()) { finishTask(task); break; }
             const key = task.sheet.toLowerCase();
             if (this.db[key] && newData) {
               if (key === "records") {
@@ -558,6 +627,7 @@ export const useMainStore = defineStore("main", {
             }
           } else if (task.taskName === "addRows") {
             newData = await addRows(task.sheet, task.payload);
+            if (!isCurrent()) { finishTask(task); break; }
             const key = task.sheet.toLowerCase();
             if (this.db[key] && Array.isArray(newData)) {
               if (key === "records") {
@@ -577,6 +647,7 @@ export const useMainStore = defineStore("main", {
             }
           } else if (task.taskName === "bulkImport") {
             newData = await bulkImport(task.payload);
+            if (!isCurrent()) { finishTask(task); break; }
             if (newData) {
               this.db = newData;
               if (this.db.records) {
@@ -585,6 +656,7 @@ export const useMainStore = defineStore("main", {
             }
           } else if (task.taskName === "updateRow") {
             newData = await updateRow(task.sheet, task.payload);
+            if (!isCurrent()) { finishTask(task); break; }
             const key = task.sheet.toLowerCase();
             if (this.db[key] && newData) {
               if (key === "records") {
@@ -597,6 +669,7 @@ export const useMainStore = defineStore("main", {
             }
           } else if (task.taskName === "deleteRow") {
             newData = await deleteRow(task.sheet, task.payload);
+            if (!isCurrent()) { finishTask(task); break; }
             const key = task.sheet.toLowerCase();
             if (this.db[key] && newData) {
               // For junction tables (compound key), optimistic update already removed the row.
@@ -607,22 +680,45 @@ export const useMainStore = defineStore("main", {
                 this.db[key] = this.db[key].filter(r => r.ID !== newData.id);
               }
             }
+          } else {
+            throw new Error(`Неизвестная операция: ${task.taskName}`);
           }
 
-          this.syncQueue.shift();
+          finishTask(task);
+          attempts = 0;
           this.syncStatus = "synced";
         } catch (e) {
           console.error("Ошибка синхронизации:", e);
+          if (!isCurrent()) {
+            if (!e.retryable) finishTask(task);
+            break;
+          }
           this.syncStatus = "error";
-          this.showToast(
-            "Ошибка синхронизации. Будет повторная попытка.",
-            "error",
-          );
-          await new Promise((r) => setTimeout(r, 4000));
+
+          if (!e.retryable) {
+            // The server will never accept this change: drop it so that the rest can be saved
+            finishTask(task);
+            attempts = 0;
+            hasRejected = true;
+            this.showToast(`Изменение не сохранено: ${e.message}`, "error");
+            continue;
+          }
+
+          if (attempts === 0) {
+            this.showToast("Нет связи с сервером. Изменения сохранятся, когда она появится.", "error");
+          }
+          const delay = Math.min(RETRY_BASE_MS * 2 ** attempts, RETRY_MAX_MS);
+          attempts++;
+          await new Promise((r) => setTimeout(r, delay));
         }
       }
+
+      if (this._runningQueue === queue) this._runningQueue = null;
+      if (!isCurrent()) return;
       this.isSyncing = false;
       this.syncStatus = "synced";
+      // Rejected changes are still on screen: show what is really stored
+      if (hasRejected) await this.loadInitialData();
     },
 
     // ========================
@@ -651,7 +747,7 @@ export const useMainStore = defineStore("main", {
       };
 
       const FIELD_MAPS = {
-        users: { id: "ID", username: "Username", password: "Password", name: "Name", phone: "Phone", role: "Role", status: "Status", organization_id: "OrganizationID", created_at: "CreatedAt", last_login_at: "LastLoginAt" },
+        users: { id: "ID", username: "Username", name: "Name", phone: "Phone", role: "Role", status: "Status", organization_id: "OrganizationID", created_at: "CreatedAt", last_login_at: "LastLoginAt" },
         records: { id: "ID", client_name: "ClientName", phone: "Phone", car_number: "CarNumber", brand_id: "BrandID", model_id: "ModelID", master_id: "MasterID", start_time: "StartTime", end_time: "EndTime", status: "Status", services_json: "ServicesJSON", additional_services: "AdditionalServices", total_amount: "TotalAmount", comment: "Comment", is_paid: "IsPaid", organization_id: "OrganizationID" },
         services: { id: "ID", name: "Name", price: "Price", organization_id: "OrganizationID", category_id: "CategoryID", global_service_id: "GlobalServiceID", is_custom: "IsCustom" },
         brands: { id: "ID", name: "Name" },
